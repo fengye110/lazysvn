@@ -97,9 +97,9 @@ brew uninstall lazysvn
 - `+`: toggle diff view (side-by-side / unified)
 - `l`: open the file log for the selected file (navigate revisions; `→` focuses the diff pane)
 - `L` or `Tab`: switch to the `SVN log(L)` tab
-- `C`: switch back to the `变化(C)` tab
+- `m`: switch back to the `变化(m)` tab
 - `↑` at the top of a list: focus the tab bar; `←`/`→` select a tab, `↓`/`Enter` returns to content
-- `Tab`: toggle between the `变化(C)` and `SVN log(L)` tabs
+- `Tab`: toggle between the `变化(m)` and `SVN log(L)` tabs
 - In log view: `j`/`k` move revisions, `Enter`/`→` opens the file list, `j`/`k` previews each file's diff, `+` toggles side-by-side/unified, `←`/`→` switch focus, `←`/`Esc` returns to the log layout
 - `c`: commit marked files (or current file)
 - `a`: add marked/selected unversioned files (`?`)

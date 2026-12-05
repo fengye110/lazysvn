@@ -16,7 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/cursor"
+	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -40,6 +41,18 @@ var (
 	diffSepStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	diffHeadStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Bold(true)
 	diffCloseHint    = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	commitBarStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Background(commitEditorBg)
+	commitTrackStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Background(commitEditorBg)
+)
+
+// 提交编辑区使用独立背景色，区分左栏上半（文件列表）与下半（提交输入）。
+var commitEditorBg = lipgloss.Color("236")
+
+var (
+	commitEditorBaseStyle = lipgloss.NewStyle().Background(commitEditorBg)
+	commitEditorTextStyle = lipgloss.NewStyle().Background(commitEditorBg).Foreground(lipgloss.Color("7"))
+	commitEditorHintStyle = lipgloss.NewStyle().Background(commitEditorBg).Foreground(lipgloss.Color("8"))
+	commitErrStyle        = lipgloss.NewStyle().Background(commitEditorBg).Foreground(lipgloss.Color("9"))
 )
 
 type statusEntry struct {
@@ -94,6 +107,13 @@ const (
 	focusRight
 )
 
+// 提交编辑区焦点：输入框 / 提交按钮 / 取消按钮。
+const (
+	commitFocusInput = iota
+	commitFocusSubmit
+	commitFocusCancel
+)
+
 type logListMsg struct {
 	entries []logEntry
 	raw     string
@@ -122,8 +142,11 @@ type model struct {
 	height int
 
 	commitPrompt bool
-	commitInput  textinput.Model
+	commitInput  textarea.Model
 	commitPaths  []string
+	commitFocus  int
+	commitScroll int
+	commitErr    string
 
 	commitPrevTitle string
 	commitPrevBody  string
@@ -231,19 +254,33 @@ func main() {
 }
 
 func initialModel() model {
-	ti := textinput.New()
-	// 不使用 textinput.Placeholder：bubbles v0.21.0 在 Width<=0 时
-	// placeholderView 只分配 1 个 rune，导致占位文案只显示第一个字。
-	// 占位提示由 renderFooter 自行渲染。
-	ti.Prompt = "> "
-	ti.CharLimit = 200
+	ta := textarea.New()
+	// 关闭行号与默认左侧粗边框 Prompt，编辑区嵌入左栏，不加额外边框。
+	ta.ShowLineNumbers = false
+	ta.Prompt = ""
+	ta.CharLimit = 2000
+	ta.Placeholder = "输入提交信息…"
+
+	// 编辑区统一背景色，与上半区文件列表区分层级。
+	ta.FocusedStyle.Base = ta.FocusedStyle.Base.Background(commitEditorBg)
+	ta.BlurredStyle.Base = ta.BlurredStyle.Base.Background(commitEditorBg)
+	ta.FocusedStyle.CursorLine = ta.FocusedStyle.CursorLine.Background(commitEditorBg)
+	ta.BlurredStyle.CursorLine = ta.BlurredStyle.CursorLine.Background(commitEditorBg)
+	ta.FocusedStyle.Text = ta.FocusedStyle.Text.Background(commitEditorBg)
+	ta.BlurredStyle.Text = ta.BlurredStyle.Text.Background(commitEditorBg)
+	ta.FocusedStyle.Placeholder = ta.FocusedStyle.Placeholder.Background(commitEditorBg)
+	ta.BlurredStyle.Placeholder = ta.BlurredStyle.Placeholder.Background(commitEditorBg)
+	ta.FocusedStyle.EndOfBuffer = ta.FocusedStyle.EndOfBuffer.Background(commitEditorBg)
+	ta.BlurredStyle.EndOfBuffer = ta.BlurredStyle.EndOfBuffer.Background(commitEditorBg)
+	ta.FocusedStyle.Prompt = ta.FocusedStyle.Prompt.Background(commitEditorBg)
+	ta.BlurredStyle.Prompt = ta.BlurredStyle.Prompt.Background(commitEditorBg)
 
 	return model{
 		marked:        map[string]struct{}{},
 		previewTitle:  "帮助",
 		previewBody:   helpText(),
 		statusLine:    "正在加载 SVN 状态...",
-		commitInput:   ti,
+		commitInput:   ta,
 		diffSplit:     true,
 		statusLoading: true,
 	}
@@ -258,6 +295,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.syncCommitEditorSize()
+		return m, nil
+
+	case cursor.BlinkMsg:
+		// 提交输入框聚焦时驱动光标闪烁；其他状态忽略。
+		if m.commitPrompt && m.commitFocus == commitFocusInput {
+			var cmd tea.Cmd
+			m.commitInput, cmd = m.commitInput.Update(msg)
+			return m, cmd
+		}
 		return m, nil
 
 	case statusMsg:
@@ -361,29 +408,41 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.commitPrompt {
 			switch msg.String() {
 			case "esc":
-				m.commitPrompt = false
-				m.commitInput.Blur()
-				// 恢复进入提交前右侧的预览内容
-				m.previewTitle = m.commitPrevTitle
-				m.previewBody = m.commitPrevBody
-				m.statusLine = "已取消提交。"
+				m.cancelCommit()
 				return m, nil
+			case "tab":
+				return m, m.cycleCommitFocus(1)
+			case "shift+tab":
+				return m, m.cycleCommitFocus(-1)
+			case "ctrl+s":
+				return m, m.tryCommit()
 			case "enter":
-				message := strings.TrimSpace(m.commitInput.Value())
-				if message == "" {
-					m.statusLine = "提交信息不能为空。"
+				switch m.commitFocus {
+				case commitFocusSubmit:
+					return m, m.tryCommit()
+				case commitFocusCancel:
+					m.cancelCommit()
 					return m, nil
 				}
-				paths := append([]string(nil), m.commitPaths...)
-				m.commitPrompt = false
-				m.commitInput.Blur()
-				m.statusLine = "正在执行 svn commit..."
-				return m, commitCmd(paths, message)
-			default:
-				var cmd tea.Cmd
-				m.commitInput, cmd = m.commitInput.Update(msg)
-				return m, cmd
+			case "left", "right":
+				// 按钮聚焦时左右键切换两个按钮；输入框聚焦时交给 textarea。
+				if m.commitFocus != commitFocusInput {
+					if m.commitFocus == commitFocusSubmit {
+						m.commitFocus = commitFocusCancel
+					} else {
+						m.commitFocus = commitFocusSubmit
+					}
+					return m, nil
+				}
 			}
+			if m.commitFocus != commitFocusInput {
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.commitInput, cmd = m.commitInput.Update(msg)
+			m.commitErr = ""
+			m.syncCommitScroll()
+			return m, cmd
 		}
 
 		if m.deleteConfirm {
@@ -493,7 +552,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.openLogTab(true)
 		case "tab":
 			return m, m.openLogTab(false)
-		case "C":
+		case "m":
 			return m, m.switchTab(false)
 		case "u":
 			m.statusLine = "正在执行 svn update..."
@@ -546,12 +605,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.commitPrevBody = m.previewBody
 			m.commitPaths = m.commitTargets()
 			m.commitPrompt = true
+			m.commitFocus = commitFocusInput
+			m.commitScroll = 0
+			m.commitErr = ""
 			m.commitInput.SetValue("")
-			m.commitInput.Focus()
+			focusCmd := m.commitInput.Focus()
+			m.syncCommitEditorSize()
 			m.previewTitle = "待提交文件"
 			m.previewBody = m.commitPreview(m.commitPaths)
-			m.statusLine = fmt.Sprintf("提交 %d 个路径，请输入提交信息。", len(m.commitPaths))
-			return m, nil
+			m.statusLine = "输入提交信息，Tab 切换按钮，Esc 取消。"
+			return m, focusCmd
 		case "h", "?":
 			m.previewTitle = "帮助"
 			m.previewBody = helpText()
@@ -567,6 +630,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+	}
+
+	// 光标闪烁（cursor.BlinkMsg）等非按键消息转发给提交输入框，
+	// 驱动 textarea 光标闪烁；其他状态忽略。
+	if m.commitPrompt && m.commitFocus == commitFocusInput {
+		var cmd tea.Cmd
+		m.commitInput, cmd = m.commitInput.Update(msg)
+		return m, cmd
 	}
 
 	return m, nil
@@ -693,7 +764,7 @@ func (m model) handleLogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "L":
 		return m, m.openLogTab(true)
-	case "C":
+	case "m":
 		return m, m.switchTab(false)
 	case "+":
 		m.diffSplit = !m.diffSplit
@@ -779,7 +850,7 @@ func (m model) handleFileLogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.selectFileLogRevisionCmd()
 	case "L":
 		return m, m.openLogTab(true)
-	case "C":
+	case "m":
 		return m, m.switchTab(false)
 	case "+":
 		m.diffSplit = !m.diffSplit
@@ -919,43 +990,70 @@ func (m *model) exitLogMode() {
 	}
 }
 
-func (m model) View() string {
-	if m.width == 0 || m.height == 0 {
-		return "加载中..."
-	}
+// paneLayout 记录双栏布局下左右面板的尺寸（宽度含边框，高度为内容高度）。
+type paneLayout struct {
+	leftW, leftH   int
+	rightW, rightH int
+	stacked        bool
+}
 
-	tabs := m.renderTabs(m.width)
-	bodyH := m.height - 4
+// layoutPanes 计算当前终端尺寸下左右面板的尺寸。
+// 窄终端（<110 列）改为上下堆叠布局。
+func layoutPanes(width, height int) paneLayout {
+	bodyH := height - 4
 	if bodyH < 6 {
 		bodyH = 6
 	}
-
 	frameW := paneStyle().GetHorizontalFrameSize()
 	frameH := paneStyle().GetVerticalFrameSize()
-	contentW := max(8, m.width-frameW)
-	body := ""
+	contentW := max(8, width-frameW)
 
-	// Use a stacked layout in narrower terminals to avoid right-edge clipping.
-	if m.width < 110 {
+	if width < 110 {
 		topOuterH := bodyH * 45 / 100
 		if topOuterH < 4 {
 			topOuterH = bodyH / 2
 		}
 		bottomOuterH := bodyH - topOuterH
-		top := m.renderLeftPane(contentW, max(3, topOuterH-frameH))
-		bottom := m.renderRightPane(contentW, max(3, bottomOuterH-frameH))
+		return paneLayout{
+			leftW:   contentW,
+			leftH:   max(3, topOuterH-frameH),
+			rightW:  contentW,
+			rightH:  max(3, bottomOuterH-frameH),
+			stacked: true,
+		}
+	}
+
+	leftTotalW := width * 45 / 100
+	if leftTotalW < 40 {
+		leftTotalW = width / 2
+	}
+	rightTotalW := width - leftTotalW
+	return paneLayout{
+		leftW:  max(8, leftTotalW-frameW),
+		leftH:  max(3, bodyH-frameH),
+		rightW: max(8, rightTotalW-frameW),
+		rightH: max(3, bodyH-frameH),
+	}
+}
+
+func (m model) View() string {
+	if m.width == 0 || m.height == 0 {
+		return "加载中..."
+	}
+
+	lay := layoutPanes(m.width, m.height)
+	var body string
+	if lay.stacked {
+		top := m.renderLeftPane(lay.leftW, lay.leftH)
+		bottom := m.renderRightPane(lay.rightW, lay.rightH)
 		body = lipgloss.JoinVertical(lipgloss.Left, top, bottom)
 	} else {
-		leftTotalW := m.width * 45 / 100
-		if leftTotalW < 40 {
-			leftTotalW = m.width / 2
-		}
-		rightTotalW := m.width - leftTotalW
-		left := m.renderLeftPane(max(8, leftTotalW-frameW), max(3, bodyH-frameH))
-		right := m.renderRightPane(max(8, rightTotalW-frameW), max(3, bodyH-frameH))
+		left := m.renderLeftPane(lay.leftW, lay.leftH)
+		right := m.renderRightPane(lay.rightW, lay.rightH)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, left, right)
 	}
 
+	tabs := m.renderTabs(m.width)
 	footer := m.renderFooter(m.width)
 	return strings.Join([]string{tabs, body, footer}, "\n")
 }
@@ -1021,10 +1119,10 @@ func (m model) renderTabs(width int) string {
 		active = active.Background(lipgloss.Color("12")).Foreground(lipgloss.Color("15"))
 	}
 
-	changes := inactive.Render("变化(C)")
+	changes := inactive.Render("变化(m)")
 	logTab := inactive.Render("SVN 日志(L)")
 	if m.mode == modeChanges {
-		changes = active.Render("变化(C)")
+		changes = active.Render("变化(m)")
 	} else {
 		logTab = active.Render("SVN 日志(L)")
 	}
@@ -1220,11 +1318,25 @@ func (m model) renderChangesPane(contentWidth, contentHeight int) string {
 	innerWidth := paneInnerWidth(contentWidth)
 	rows := max(1, contentHeight)
 
+	// 提交状态下左栏下半区显示提交信息编辑区（上半区保留变化列表）。
+	listRows := rows
+	editorRows := 0
+	if m.commitPrompt {
+		editorRows = commitEditorHeight(rows)
+		listRows = max(1, rows-editorRows)
+	}
+
 	mid := ""
-	if len(m.entries) > 0 {
+	if len(m.entries) > 0 && !m.commitPrompt {
+		// 提交状态下列表不可操作，避免显示“回车或者空格选中”造成误导。
 		mid = "回车或者空格选中"
 	}
-	lines := []string{renderPaneTitleMid("变化", mid, "选中待操作文件后操作", innerWidth)}
+	hint := "space 键选中文件, c 提交"
+	if m.commitPrompt {
+		// 提交状态下列表仅展示，按键进入编辑区，提示改为取消方式。
+		hint = "Esc 取消提交"
+	}
+	lines := []string{renderPaneTitleMid("变化", mid, hint, innerWidth)}
 	if len(m.entries) == 0 {
 		switch {
 		case m.statusLoading:
@@ -1234,11 +1346,19 @@ func (m model) renderChangesPane(contentWidth, contentHeight int) string {
 		default:
 			lines = append(lines, "工作副本干净。")
 		}
+		if m.commitPrompt && editorRows > 1 {
+			// 编辑区固定从面板下半部分开始，与有文件列表时保持一致。
+			for len(lines) < listRows {
+				lines = append(lines, "")
+			}
+			lines = append(lines, m.renderCommitEditor(innerWidth, editorRows)...)
+		}
 		return border.Render(strings.Join(lines, "\n"))
 	}
 
-	start := m.scrollStart(rows - 1)
-	end := min(len(m.entries), start+rows-1)
+	visible := max(0, listRows-1)
+	start := windowStart(m.cursor, len(m.entries), visible)
+	end := min(len(m.entries), start+visible)
 	for i := start; i < end; i++ {
 		entry := m.entries[i]
 		cursor := " "
@@ -1254,7 +1374,196 @@ func (m model) renderChangesPane(contentWidth, contentHeight int) string {
 		lines = append(lines, truncate(line, innerWidth))
 	}
 
+	if m.commitPrompt && editorRows > 1 {
+		// 文件列表固定占用上半区 listRows 行，编辑区从下半区开始，
+		// 文件较少时用空行补齐，保证位置对应设计稿红框。
+		for len(lines) < listRows {
+			lines = append(lines, "")
+		}
+		lines = append(lines, m.renderCommitEditor(innerWidth, editorRows)...)
+	}
+
 	return border.Render(strings.Join(lines, "\n"))
+}
+
+// commitEditorHeight 返回提交编辑区占用的行数（含摘要/按钮/提示行）。
+// 编辑区位于左栏下半部分，高度约为面板内容高度的一半。
+func commitEditorHeight(panelRows int) int {
+	if panelRows < 3 {
+		return 0
+	}
+	if panelRows < 6 {
+		// 极矮终端：只保留 1 行输入 + 1 行按钮
+		return min(2, panelRows-1)
+	}
+	h := panelRows / 2
+	if h < 4 {
+		h = 4
+	}
+	if h > panelRows-2 {
+		h = panelRows - 2
+	}
+	return h
+}
+
+type commitEditorLayout struct {
+	textareaWidth  int
+	textareaHeight int
+	showSpacer     bool
+	showSummary    bool
+	showHint       bool
+}
+
+// commitEditorLayoutFor 根据编辑区总行数决定内部各部件尺寸。
+// 空间不足时依次省略提示行、空行、摘要行，保证输入框与按钮优先显示。
+func commitEditorLayoutFor(innerWidth, editorRows int) commitEditorLayout {
+	l := commitEditorLayout{
+		// 右侧预留 1 列间隔 + 1 列滚动条
+		textareaWidth: max(4, innerWidth-2),
+		showSummary:   editorRows >= 4,
+		showSpacer:    editorRows >= 6,
+		showHint:      editorRows >= 7,
+	}
+	fixed := 1 // 按钮行
+	if l.showSummary {
+		fixed++
+	}
+	if l.showSpacer {
+		fixed++
+	}
+	if l.showHint {
+		fixed++
+	}
+	l.textareaHeight = max(1, editorRows-fixed)
+	return l
+}
+
+// commitTargetSummary 生成提交编辑区顶部的目标摘要。
+// 完整文件列表由右侧“待提交文件”面板展示，这里多文件只显示数量。
+func (m model) commitTargetSummary() string {
+	switch {
+	case len(m.commitPaths) == 1 && m.commitPaths[0] == ".":
+		return "提交信息：当前工作副本"
+	case len(m.commitPaths) == 1:
+		return fmt.Sprintf("提交信息：%s", m.commitPaths[0])
+	default:
+		return fmt.Sprintf("提交信息：%d 个文件（完整列表见右侧）", len(m.commitPaths))
+	}
+}
+
+// renderCommitEditor 渲染左栏下半区的提交信息编辑区。
+func (m model) renderCommitEditor(innerWidth, editorRows int) []string {
+	layout := commitEditorLayoutFor(innerWidth, editorRows)
+	lines := make([]string, 0, editorRows)
+
+	if layout.showSpacer {
+		lines = append(lines, commitBgSpaces(innerWidth))
+	}
+	if layout.showSummary {
+		summary := commitEditorTextStyle.Render(m.commitTargetSummary())
+		if m.commitErr != "" {
+			summary = commitErrStyle.Render(m.commitErr)
+		}
+		lines = append(lines, fillCommitBg(summary, innerWidth))
+	}
+
+	viewLines := strings.Split(m.commitInput.View(), "\n")
+	for len(viewLines) < layout.textareaHeight {
+		viewLines = append(viewLines, "")
+	}
+	if len(viewLines) > layout.textareaHeight {
+		viewLines = viewLines[:layout.textareaHeight]
+	}
+	bars := scrollbarCells(layout.textareaHeight, m.commitInput.LineCount(), m.commitScroll)
+	for i := 0; i < layout.textareaHeight && i < len(viewLines); i++ {
+		// textarea 行自带编辑区背景，补齐部分同样用背景色填满。
+		line := fillCommitBg(truncate(viewLines[i], layout.textareaWidth), layout.textareaWidth)
+		lines = append(lines, fillCommitBg(line+commitBgSpaces(1)+bars[i], innerWidth))
+	}
+
+	lines = append(lines, m.renderCommitButtons(innerWidth))
+	if layout.showHint {
+		lines = append(lines, fillCommitBg(
+			commitEditorHintStyle.Render("Enter 换行  Tab 切换按钮  Esc 取消"), innerWidth))
+	}
+	return lines
+}
+
+// renderCommitButtons 渲染居中的「提交」「取消」按钮行。
+func (m model) renderCommitButtons(width int) string {
+	text := commitButton("提交", m.commitFocus == commitFocusSubmit) +
+		commitBgSpaces(4) + commitButton("取消", m.commitFocus == commitFocusCancel)
+	pad := (width - ansi.StringWidth(text)) / 2
+	if pad < 0 {
+		pad = 0
+	}
+	return fillCommitBg(commitBgSpaces(pad)+text, width)
+}
+
+func commitButton(label string, focused bool) string {
+	style := lipgloss.NewStyle().Padding(0, 1).Background(lipgloss.Color("238"))
+	if focused {
+		return style.Background(lipgloss.Color("11")).Foreground(lipgloss.Color("0")).
+			Bold(true).Render(label)
+	}
+	return style.Foreground(lipgloss.Color("7")).Render(label)
+}
+
+func commitBgSpaces(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return commitEditorBaseStyle.Render(strings.Repeat(" ", n))
+}
+
+// fillCommitBg 将内容按显示宽度补齐到 width，补齐部分使用编辑区背景色。
+func fillCommitBg(content string, width int) string {
+	content = truncate(content, width)
+	if w := ansi.StringWidth(content); w < width {
+		content += commitBgSpaces(width - w)
+	}
+	return content
+}
+
+// scrollbarCells 生成纵向滚动条每行的字符：滑块 █、轨道 │。
+// 内容不超过可视高度时不显示滚动条，但单元格仍带编辑区背景色，
+// 避免背景块最右列出现未填充的断口。
+func scrollbarCells(rows, total, scroll int) []string {
+	cells := make([]string, max(0, rows))
+	for i := range cells {
+		cells[i] = commitBgSpaces(1)
+	}
+	if rows <= 0 || total <= rows {
+		return cells
+	}
+
+	thumbRows := rows * rows / total
+	if thumbRows < 1 {
+		thumbRows = 1
+	}
+	if thumbRows > rows {
+		thumbRows = rows
+	}
+	maxScroll := total - rows
+	if maxScroll < 1 {
+		maxScroll = 1
+	}
+	maxTop := rows - thumbRows
+	top := scroll * maxTop / maxScroll
+	if top < 0 {
+		top = 0
+	}
+	if top > maxTop {
+		top = maxTop
+	}
+	for i := range cells {
+		if i >= top && i < top+thumbRows {
+			cells[i] = commitBarStyle.Render("█")
+		} else {
+			cells[i] = commitTrackStyle.Render("│")
+		}
+	}
+	return cells
 }
 
 // isRuleLine 判断该行是否为分隔线（仅由 - 或 = 组成，长度至少 3）。
@@ -1543,25 +1852,10 @@ func colorizeDiffLine(line string) string {
 }
 
 func (m model) renderFooter(width int) string {
-	help := "j/k 移动  空格 标记  d 差异  l 日志  h 帮助  c 提交  a 添加  v 还原  D 删除  u 更新  r 刷新  q 退出"
+	help := "j/k 移动  空格: 选中文件  d 差异  l 日志  h 帮助  c 提交  a 添加  v 还原  D 删除  u 更新  r 刷新  q 退出"
 	if m.commitPrompt {
-		var prefix string
-		switch {
-		case len(m.commitPaths) == 1 && m.commitPaths[0] == ".":
-			prefix = "提交当前工作副本："
-		case len(m.commitPaths) == 1:
-			prefix = fmt.Sprintf("提交 %s：", m.commitPaths[0])
-		default:
-			prefix = fmt.Sprintf("提交 %d 个文件：%s：", len(m.commitPaths), strings.Join(m.commitPaths, "、"))
-		}
-
-		text := prefix + m.commitInput.View()
-		if m.commitInput.Value() == "" {
-			text += lipgloss.NewStyle().Foreground(lipgloss.Color("8")).
-				Render("提交信息（输入后回车提交，Esc 取消）")
-		}
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("11")).
-			Render(truncate(text, max(8, width)))
+		// 提交编辑中空格作为普通字符输入编辑区，帮助改为提交相关按键。
+		help = "Enter 换行  Tab 切换按钮  Ctrl+S 直接提交  Esc 取消"
 	}
 	if m.deleteConfirm {
 		names := strings.Join(m.deletePaths, "、")
@@ -1592,9 +1886,94 @@ func (m model) renderFooter(width int) string {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("11")).
 			Render(truncate(text, max(8, width)))
 	}
-	text := truncate(fmt.Sprintf("%s | %s", help, m.statusLine), max(8, width))
+	status := m.statusLine
+	avail := max(8, width)
+	helpWidth := avail - ansi.StringWidth(status) - 3 // " | " 分隔
+	if helpWidth < 8 {
+		// 空间不足时优先保留状态行，避免重要提示被帮助文字挤掉。
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("8")).
+			Render(truncate(status, avail))
+	}
+	text := truncate(help, helpWidth) + " | " + status
 	return lipgloss.NewStyle().Foreground(lipgloss.Color("8")).
 		Render(text)
+}
+
+// syncCommitEditorSize 按当前终端尺寸同步提交编辑区的 textarea 宽高。
+func (m *model) syncCommitEditorSize() {
+	if !m.commitPrompt {
+		return
+	}
+	lay := layoutPanes(m.width, m.height)
+	innerWidth := paneInnerWidth(lay.leftW)
+	editorRows := commitEditorHeight(lay.leftH)
+	if editorRows <= 1 {
+		return
+	}
+	layout := commitEditorLayoutFor(innerWidth, editorRows)
+	m.commitInput.SetWidth(layout.textareaWidth)
+	m.commitInput.SetHeight(layout.textareaHeight)
+	m.syncCommitScroll()
+}
+
+// syncCommitScroll 让滚动条偏移跟随光标（与 textarea 内部的跟随滚动一致）。
+func (m *model) syncCommitScroll() {
+	height := m.commitInput.Height()
+	if height <= 0 {
+		return
+	}
+	total := m.commitInput.LineCount()
+	if total <= height {
+		m.commitScroll = 0
+		return
+	}
+	maxScroll := total - height
+	m.commitScroll = min(max(m.commitScroll, 0), maxScroll)
+
+	cursor := m.commitInput.Line()
+	if cursor < m.commitScroll {
+		m.commitScroll = cursor
+	}
+	if cursor >= m.commitScroll+height {
+		m.commitScroll = cursor - height + 1
+	}
+}
+
+func (m *model) cycleCommitFocus(delta int) tea.Cmd {
+	m.commitFocus = (m.commitFocus + delta + 3) % 3
+	if m.commitFocus == commitFocusInput {
+		return m.commitInput.Focus()
+	}
+	m.commitInput.Blur()
+	return nil
+}
+
+// tryCommit 校验并执行提交；提交信息为空时留在编辑区并提示。
+func (m *model) tryCommit() tea.Cmd {
+	message := strings.TrimSpace(m.commitInput.Value())
+	if message == "" {
+		m.commitErr = "提交信息不能为空"
+		m.statusLine = "提交信息不能为空，请先输入提交信息。"
+		return nil
+	}
+	paths := append([]string(nil), m.commitPaths...)
+	m.commitPrompt = false
+	m.commitInput.Blur()
+	m.commitErr = ""
+	m.commitScroll = 0
+	m.statusLine = "正在执行 svn commit..."
+	return commitCmd(paths, message)
+}
+
+func (m *model) cancelCommit() {
+	m.commitPrompt = false
+	m.commitInput.Blur()
+	m.commitErr = ""
+	m.commitScroll = 0
+	// 恢复进入提交前右侧的预览内容
+	m.previewTitle = m.commitPrevTitle
+	m.previewBody = m.commitPrevBody
+	m.statusLine = "已取消提交。"
 }
 
 func (m *model) moveCursor(delta int) {
@@ -1762,10 +2141,6 @@ func (m model) maybeFollowDiff() tea.Cmd {
 		return diffCmd(p)
 	}
 	return nil
-}
-
-func (m model) scrollStart(rows int) int {
-	return windowStart(m.cursor, len(m.entries), rows)
 }
 
 func windowStart(cursor, total, rows int) int {
@@ -2121,17 +2496,17 @@ func helpText() string {
 LazySVN 按键：
   j/k 或方向键   移动
   g / G          顶部 / 底部
-  空格 / 回车     标记 / 取消标记
+  空格 / 回车     选中 / 取消选中文件
   d              查看选中文件差异
   l              文件日志（→ 查看差异）
   L 或 Tab       打开 SVN 日志 tab
-  C              切回变化 tab
+  m              切回变化 tab
   列表顶部 ↑      聚焦 tab 栏，←/→ 选择
   ← / →          日志视图切换左右窗口
   +              切换差异显示方式
   日志内 Enter    查看文件差异
   日志内 Esc      关闭差异 / 退出日志
-  c              提交标记文件（或当前）
+  c              提交标记文件（左栏下方编辑提交信息）
   a              添加未版本化文件（?）
   v              还原标记/当前文件（需确认）
   D              删除文件（需确认，暂不支持目录）
